@@ -1,0 +1,85 @@
+
+name: Render Baarle Map Documentary
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Project
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Extract Project ZIP
+        run: |
+          set -e
+          test -f baarle-video.zip
+          unzip -o baarle-video.zip -d .
+
+          test -f baarle-video/package.json
+          test -f baarle-video/src/index.ts
+          test -f baarle-video/src/Root.tsx
+          test -f baarle-video/src/Video.tsx
+          test -f baarle-video/src/timing.json
+          test -f baarle-video/public/audio/voice.mp3
+          test -f baarle-video/public/audio/bgm.mp3
+          test -f baarle-video/public/fonts/HindSiliguri-Bold.ttf
+
+          echo "Project files verified"
+
+      - name: Install Dependencies
+        working-directory: baarle-video
+        run: npm install --no-audit --no-fund
+
+      - name: Generate Map Data
+        working-directory: baarle-video
+        run: npm run data
+
+      - name: Verify Map Data
+        working-directory: baarle-video
+        run: |
+          set -e
+          test -s public/data/countries.json
+          test -s public/data/baarle.json
+          echo "Map data verified"
+
+      - name: Install Remotion Browser
+        working-directory: baarle-video
+        run: npx remotion browser ensure
+
+      - name: Create Output Folder
+        working-directory: baarle-video
+        run: mkdir -p out
+
+      - name: Render Full HD Video
+        working-directory: baarle-video
+        run: |
+          npx remotion render src/index.ts BaarleMap out/baarle.mp4 --codec=h264 --concurrency=2 --crf=18
+
+      - name: Verify Final Video
+        working-directory: baarle-video
+        run: |
+          set -e
+          test -s out/baarle.mp4
+          ls -lh out/baarle.mp4
+          echo "BAARLE VIDEO RENDER SUCCESSFUL"
+
+      - name: Upload Final MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: Baarle-Map-Full-HD
+          path: baarle-video/out/baarle.mp4
+          if-no-files-found: error
+          retention-days: 7
+          
