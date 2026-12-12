@@ -10,7 +10,7 @@ permissions:
 jobs:
   render:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
       - name: Checkout Project
@@ -32,15 +32,214 @@ jobs:
           test -f baarle-video/src/Root.tsx
           test -f baarle-video/src/Video.tsx
           test -f baarle-video/src/timing.json
-          test -f baarle-video/public/audio/voice.mp3
-          test -f baarle-video/public/audio/bgm.mp3
-          test -f baarle-video/public/fonts/HindSiliguri-Bold.ttf
+          test -s baarle-video/public/audio/voice.mp3
+          test -s baarle-video/public/audio/bgm.mp3
+          test -s baarle-video/public/fonts/HindSiliguri-Bold.ttf
+          test -f baarle-video/scripts/fetch-data.mjs
 
-          echo "Project files verified"
+          echo "Project verified"
 
       - name: Install Dependencies
         working-directory: baarle-video
         run: npm install --no-audit --no-fund
+
+      - name: Repair Map Data Downloader
+        working-directory: baarle-video
+        shell: bash
+        run: |
+          cat > scripts/fetch-data.mjs <<'EOF'
+          import fs from 'node:fs';
+          import osmtogeojson from 'osmtogeojson';
+
+          const sleep = ms =>
+            new Promise(resolve => setTimeout(resolve, ms));
+
+          async function getJSON(url, options = {}) {
+            let lastError;
+
+            for (let attempt = 1; attempt <= 4; attempt++) {
+              try {
+                const response = await fetch(url, {
+                  ...options,
+                  signal: AbortSignal.timeout(120000),
+                  headers: {
+                    'User-Agent': 'Baarle-Documentary-Renderer/1.0',
+                    ...options.headers
+                  }
+                });
+
+                const body = await response.text();
+
+                if (!response.ok) {
+                  throw new Error(
+                    `HTTP ${response.status}: ${body.slice(0, 300)}`
+                  );
+                }
+
+                let json;
+                try {
+                  json = JSON.parse(body);
+                } catch {
+                  throw new Error(
+                    `Invalid JSON: ${body.slice(0, 300)}`
+                  );
+                }
+
+                return json;
+              } catch (error) {
+                lastError = error;
+                console.log(
+                  `Attempt ${attempt}/4 failed: ${error.message}`
+                );
+
+                if (attempt < 4) {
+                  await sleep(attempt * 5000);
+                }
+              }
+            }
+
+            throw lastError;
+          }
+
+          const round = c =>
+            typeof c[0] === 'number'
+              ? [+c[0].toFixed(5), +c[1].toFixed(5)]
+              : c.map(round);
+
+          fs.mkdirSync('public/data', { recursive: true });
+
+          // Natural Earth country boundaries
+          const NE =
+            'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_admin_0_countries.geojson';
+
+          console.log('Downloading Natural Earth data...');
+
+          const ne = await getJSON(NE);
+
+          if (!Array.isArray(ne.features) || !ne.features.length) {
+            throw new Error('Natural Earth data is empty or invalid');
+          }
+
+          const countries = ne.features
+            .filter(f => f.geometry?.coordinates?.length)
+            .map(f => ({
+              c: f.properties.ADM0_A3,
+              n: f.properties.NAME,
+              g: {
+                type: f.geometry.type,
+                coordinates: round(f.geometry.coordinates)
+              }
+            }));
+
+          if (!countries.length) {
+            throw new Error('No country geometries found');
+          }
+
+          fs.writeFileSync(
+            'public/data/countries.json',
+            JSON.stringify(countries)
+          );
+
+          console.log(`Countries saved: ${countries.length}`);
+
+          // OpenStreetMap Baarle boundaries
+          const query = `
+          [out:json][timeout:90];
+          (
+            rel["boundary"="administrative"]
+              ["admin_level"="8"]["name"="Baarle-Hertog"];
+            rel["boundary"="administrative"]
+              ["admin_level"="8"]["name"="Baarle-Nassau"];
+          );
+          out geom;
+          `;
+
+          const endpoints = [
+            'https://overpass-api.de/api/interpreter',
+            'https://overpass.kumi.systems/api/interpreter',
+            'https://overpass.private.coffee/api/interpreter'
+          ];
+
+          let osm = null;
+
+          for (const endpoint of endpoints) {
+            try {
+              console.log(`Trying Overpass: ${endpoint}`);
+
+              const response = await getJSON(endpoint, {
+                method: 'POST',
+                body: 'data=' + encodeURIComponent(query),
+                headers: {
+                  'Content-Type':
+                    'application/x-www-form-urlencoded'
+                }
+              });
+
+              if (
+                !response ||
+                !Array.isArray(response.elements) ||
+                !response.elements.length
+              ) {
+                throw new Error('Overpass returned no valid elements');
+              }
+
+              osm = response;
+              console.log('Valid OpenStreetMap data received');
+              break;
+            } catch (error) {
+              console.log(`Endpoint failed: ${error.message}`);
+            }
+          }
+
+          if (!osm) {
+            throw new Error(
+              'All Overpass servers failed. Map data cannot be generated.'
+            );
+          }
+
+          const geo = osmtogeojson(osm);
+
+          if (!Array.isArray(geo.features)) {
+            throw new Error('OpenStreetMap conversion failed');
+          }
+
+          const result = {};
+
+          for (const [key, name] of [
+            ['hertog', 'Baarle-Hertog'],
+            ['nassau', 'Baarle-Nassau']
+          ]) {
+            const feature = geo.features.find(f => {
+              const p = f.properties || {};
+              return (
+                (p.name === name || p['name:en'] === name) &&
+                f.geometry &&
+                ['Polygon', 'MultiPolygon'].includes(
+                  f.geometry.type
+                )
+              );
+            });
+
+            if (!feature) {
+              throw new Error(
+                `Missing boundary geometry: ${name}`
+              );
+            }
+
+            result[key] = {
+              type: feature.geometry.type,
+              coordinates: round(feature.geometry.coordinates)
+            };
+          }
+
+          fs.writeFileSync(
+            'public/data/baarle.json',
+            JSON.stringify(result)
+          );
+
+          console.log('Baarle boundaries saved successfully');
+          console.log('Map data generation completed');
+          EOF
 
       - name: Generate Map Data
         working-directory: baarle-video
@@ -49,14 +248,35 @@ jobs:
       - name: Verify Map Data
         working-directory: baarle-video
         run: |
-          set -e
-          test -s public/data/countries.json
-          test -s public/data/baarle.json
-          echo "Map data verified"
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+
+          const countries = JSON.parse(
+            fs.readFileSync('public/data/countries.json')
+          );
+
+          const baarle = JSON.parse(
+            fs.readFileSync('public/data/baarle.json')
+          );
+
+          if (!countries.length) throw new Error('Countries missing');
+
+          for (const key of ['hertog', 'nassau']) {
+            if (!baarle[key]?.coordinates?.length) {
+              throw new Error(`${key} boundary missing`);
+            }
+          }
+
+          console.log('All map data verified');
+          EOF
 
       - name: Install Remotion Browser
         working-directory: baarle-video
         run: npx remotion browser ensure
+
+      - name: Verify Composition
+        working-directory: baarle-video
+        run: npx remotion compositions src/index.ts
 
       - name: Create Output Folder
         working-directory: baarle-video
@@ -65,7 +285,7 @@ jobs:
       - name: Render Full HD Video
         working-directory: baarle-video
         run: |
-          npx remotion render src/index.ts BaarleMap out/baarle.mp4 --codec=h264 --concurrency=2 --crf=18
+          npx remotion render src/index.ts BaarleMap out/baarle.mp4 --codec=h264 --crf=18 --concurrency=2
 
       - name: Verify Final Video
         working-directory: baarle-video
@@ -73,7 +293,7 @@ jobs:
           set -e
           test -s out/baarle.mp4
           ls -lh out/baarle.mp4
-          echo "BAARLE VIDEO RENDER SUCCESSFUL"
+          echo "BAARLE RENDER SUCCESSFUL"
 
       - name: Upload Final MP4
         uses: actions/upload-artifact@v4
@@ -82,4 +302,3 @@ jobs:
           path: baarle-video/out/baarle.mp4
           if-no-files-found: error
           retention-days: 7
-          
